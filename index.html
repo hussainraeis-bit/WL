@@ -816,7 +816,7 @@ const icon=(n,cls='ico')=>`<svg class="${cls}" aria-hidden="true"><use href="#i-
 const prefersReduced=()=>window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /* ---------- toasts: replace alert(), which blocks the page and cannot be styled ---------- */
-function toast(msg,kind='info',action,group){
+function toast(msg,kind='info',action,group,dur){
   const wrap=$('toasts'),t=document.createElement('div');
   // only one undoable status toast at a time — a stack of identical "Undo"
   // buttons gives you no way to tell which change you'd be reverting
@@ -831,7 +831,7 @@ function toast(msg,kind='info',action,group){
     t.appendChild(b);
   }
   wrap.appendChild(t);
-  const ms=action?8000:4000;                       // give undo time to be noticed
+  const ms=dur||(action?8000:4000);                // give undo time to be noticed
   setTimeout(()=>{t.style.opacity='0';setTimeout(()=>t.remove(),200)},ms);
   return t;
 }
@@ -879,15 +879,19 @@ function resolveCf(v){closeDlg('confirm');cfResolve?.(v);cfResolve=null}
 
 /* ---------- sync status ---------- */
 function sy(s){
-  const m={saving:'Saving…',saved:'Synced',error:'Offline — changes kept locally',loading:'Loading…'},
+  const m={saving:'Saving…',saved:'Synced',error:'Not synced — retrying',loading:'Loading…'},
         c={saving:'var(--gold)',saved:'var(--running)',error:'var(--danger)',loading:'var(--gold)'};
   const t=$('syncTxt');if(!t)return;
   t.textContent=m[s]||'';$('sync').style.color=c[s]||'';
 }
+/* A failed read must NOT look like an empty list. It used to return an empty
+   state and show "Synced", so the next tap saved that empty state over the
+   whole cloud document. Now a failure returns null and saving stays locked. */
 async function load(){
   sy('loading');
   try{
     const s=await getDoc(DR);
+    cloudReady=true;
     if(s.exists()){
       sy('saved');const d=s.data();let st=d.statuses||{};
       if(d.done&&d.done.length)d.done.forEach(r=>{if(!st[r])st[r]={s:2,ep:0}});
@@ -895,8 +899,33 @@ async function load(){
       if(d.passHash)localStorage.setItem('wlHash',d.passHash);
       return{st,cust:d.custom||[],ca:d.cache||{},ov:d.overrides||{},del:d.deleted||[],mig:d.mig||0,meta:d.meta||{}}
     }
-  }catch(e){console.error('load failed',e);sy('error')}
-  sy('saved');return{st:{},cust:[],ca:{},ov:{},del:[],mig:MIG_VERSION,meta:{}}   // fresh doc needs no migration
+    sy('saved');return{st:{},cust:[],ca:{},ov:{},del:[],mig:MIG_VERSION,meta:{}}   // fresh doc needs no migration
+  }catch(e){console.error('load failed',e);sy('error');return null}
+}
+
+/* ---------- local safety snapshots ----------
+   One copy per day for the last 7 days, kept on this device only. If the
+   cloud copy ever comes back far smaller, the app offers to restore. */
+const SNAP_KEY='wlSnaps',SNAP_DAYS=7;
+const countOf=(st,ci)=>Object.keys(st||{}).length+(ci||[]).length;
+const snapList=()=>{try{return JSON.parse(localStorage.getItem(SNAP_KEY)||'[]')}catch(e){return[]}};
+function snapshot(){
+  const n=countOf(ST,CI);if(!n)return;
+  const day=new Date().toISOString().slice(0,10),old=snapList();
+  const today=old.find(x=>x.day===day);
+  if(today&&n<today.n*0.5)return;                  // never let a gutted copy replace a good one
+  const list=old.filter(x=>x.day!==day);
+  list.push({day,n,data:{statuses:ST,custom:CI,cache:CA,overrides:OV,deleted:DEL,meta:META}});
+  list.sort((a,b)=>a.day<b.day?-1:1);
+  while(list.length>SNAP_DAYS)list.shift();
+  for(;list.length;list.shift()){                  // on a full storage quota, drop the oldest and retry
+    try{localStorage.setItem(SNAP_KEY,JSON.stringify(list));return}catch(e){}
+  }
+}
+function restoreSnap(sn){
+  const d=sn.data;
+  ST=d.statuses||{};CI=d.custom||[];CA=d.cache||{};OV=d.overrides||{};DEL=d.deleted||[];META=d.meta||{};syncDel();
+  allowShrink=true;save();fillGenres();render();toast(`Restored ${sn.n} titles from ${sn.day}.`,'ok');
 }
 /* Firestore rejects the whole document if any field is `undefined`, and the only
    symptom is the small sync pill flipping to "Offline". Drop them before sending. */
@@ -909,14 +938,23 @@ function strip(v){
   }
   return v;
 }
-let saving=false,saveQueued=false;
+let saving=false,saveQueued=false,cloudReady=false,lastCount=0,allowShrink=false;
 async function save(){
+  // never write before the cloud copy has been read: the in-memory list is
+  // still empty then, and setDoc replaces the whole document
+  if(!cloudReady){sy('error');return false}
+  const n=countOf(ST,CI);
+  if(!allowShrink&&lastCount>=10&&n<lastCount*0.5){
+    sy('error');
+    toast(`Save blocked: it would shrink your list from ${lastCount} to ${n} titles. Reload the app; if titles really are missing, restore a backup.`,'err',null,'guard',15000);
+    return false;
+  }
   if(saving){saveQueued=true;return true}
   saving=true;sy('saving');let ok=true;
   try{
     const payload=strip({statuses:ST,custom:CI,cache:CA,overrides:OV,deleted:DEL,mig:MIG,meta:META});
     const ph=localStorage.getItem('wlHash');if(ph)payload.passHash=ph;
-    await setDoc(DR,payload);sy('saved')
+    await setDoc(DR,payload);lastCount=n;allowShrink=false;snapshot();sy('saved')
   }
   catch(e){console.error('save failed',e);sy('error');ok=false}
   saving=false;
@@ -1998,7 +2036,7 @@ W.importJSON=async input=>{
       if(!ok){input.value='';return}
       ST=d.statuses||{};CI=d.custom||[];CA=d.cache||{};
       OV=d.overrides||{};DEL=d.deleted||[];META=d.meta||{};syncDel();   // older backups simply have none
-      save();fillGenres();render();toast('Restored from backup.','ok');
+      allowShrink=true;save();                    // a deliberate replace may be smallerfillGenres();render();toast('Restored from backup.','ok');
     }catch(e){console.error('import failed',e);toast('Could not read that file — make sure it is a watchlist JSON backup.','err')}
     input.value='';
   };
@@ -2122,17 +2160,33 @@ $('cfNo').onclick=()=>resolveCf(false);
 $('confirm').addEventListener('click',e=>{if(e.target.id==='confirm')resolveCf(false)});
 
 /* ---------------- boot ---------------- */
-onAuthStateChanged(auth,async user=>{
-  if(!user)return;
+let booting=false,bootTries=0,bootTimer=null;
+async function boot(){
+  if(booting||cloudReady)return;
+  booting=true;clearTimeout(bootTimer);
   const s=await load();
+  booting=false;
+  if(!s){                                         // keep retrying; nothing is saved meanwhile
+    if(!bootTries)toast('Could not reach your cloud list. Nothing will be saved until it loads — retrying…','err',null,'load',10000);
+    bootTimer=setTimeout(boot,Math.min(30000,2000*2**bootTries++));
+    return;
+  }
+  bootTries=0;
   ST=s.st;CI=s.cust;CA=s.ca;OV=s.ov;DEL=s.del;MIG=s.mig;META=s.meta||{};syncDel();
+  lastCount=countOf(ST,CI);
+  // the cloud copy is far smaller than what this device last saw → offer it back
+  const sn=snapList().reduce((b,x)=>!b||x.n>=b.n?x:b,null);   // fullest copy of the last 7 days
+  const shrunk=sn&&sn.n>=10&&lastCount<sn.n*0.5;
+  if(shrunk)toast(`Your cloud list has ${lastCount} titles, but this device had ${sn.n} on ${sn.day}.`,'err',{label:'Restore',fn:()=>restoreSnap(sn)},'snap',60000);
   let dirty=clampProgress()>0;
   if(MIG<MIG_VERSION){ if(migrateDone())dirty=true; MIG=MIG_VERSION; dirty=true }
-  if(dirty)save();
+  if(dirty)save();else if(!shrunk)snapshot();
   fillGenres();render();
   const nw=all().filter(d=>newCount(d)>0).length;
   if(nw)toast(`${nw} finished show${nw===1?' has':'s have'} new episodes.`,'ok');
-});
+}
+onAuthStateChanged(auth,user=>{if(user)boot()});
+addEventListener('online',()=>{if(!cloudReady&&auth.currentUser){bootTries=0;boot()}});
 /* PWA: registered late and failure-tolerant — a broken worker must never
    stop the app loading. file:// has no service worker support at all. */
 if('serviceWorker' in navigator && location.protocol.startsWith('http')){
