@@ -465,6 +465,13 @@ svg{display:block;flex-shrink:0}
 .lock-box input:focus-visible{border-color:var(--gold2)}
 .lock-err{color:var(--danger);font-size:var(--fs-xs);margin-top:var(--sp-2);min-height:18px;font-family:var(--mono)}
 body.locked>*:not(#lockScreen):not(.toasts){display:none}
+/* cloud sign-in: once per device, shown after the passcode */
+#signIn{display:none}
+body.needlogin:not(.locked)>*:not(#signIn):not(.toasts){display:none}
+body.needlogin:not(.locked)>#signIn{display:flex}
+#signIn p{color:var(--text2);font-size:var(--fs-sm);margin-bottom:var(--sp-4)}
+#signIn label{display:block;text-align:left;font-size:var(--fs-xs);color:var(--text2);margin:var(--sp-3) 0 4px}
+#signIn input{font-family:inherit;font-size:16px;text-align:left;letter-spacing:normal}
 
 /* ============ responsive ============ */
 @media(max-width:900px){
@@ -539,6 +546,21 @@ body.locked>*:not(#lockScreen):not(.toasts){display:none}
 <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9.5 12 15.5 18 9.5"/></symbol>
 <symbol id="i-undo" viewBox="0 0 24 24"><path d="M4 11.5A8 8 0 1 1 6 17"/><path d="M4 5v6.5h6.5"/></symbol>
 </defs></svg>
+
+<!-- ===== cloud sign-in (this is what protects the data; the passcode only hides the screen) ===== -->
+<form class="lock" id="signIn" aria-labelledby="siTitle">
+  <div class="lock-box">
+    <div class="lock-icon"><svg class="ico" aria-hidden="true"><use href="#i-cloud"/></svg></div>
+    <h1 id="siTitle">Sign in to your list</h1>
+    <p>Needed once on each device.</p>
+    <label for="siEmail">Email</label>
+    <input type="email" id="siEmail" autocomplete="username" required>
+    <label for="siPass">Password</label>
+    <input type="password" id="siPass" autocomplete="current-password" required aria-describedby="siErr">
+    <div class="lock-err" id="siErr" role="alert"></div>
+    <button class="btn-go" id="siBtn" type="submit" style="margin-top:12px">Sign in</button>
+  </div>
+</form>
 
 <!-- ===== passcode gate ===== -->
 <div class="lock" id="lockScreen" role="dialog" aria-modal="true" aria-labelledby="lockTitle">
@@ -806,7 +828,7 @@ body.locked>*:not(#lockScreen):not(.toasts){display:none}
 <script type="module">
 import{initializeApp}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import{getFirestore,doc,getDoc,setDoc}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import{getAuth,signInAnonymously,onAuthStateChanged}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import{getAuth,signInWithEmailAndPassword,onAuthStateChanged}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 const app=initializeApp({apiKey:"AIzaSyBrmKXcXeLMVPMDa8eR0h9ryWCsdZvKIEk",authDomain:"hussain-watchlist.firebaseapp.com",projectId:"hussain-watchlist",storageBucket:"hussain-watchlist.firebasestorage.app",messagingSenderId:"723310300304",appId:"1:723310300304:web:2a5f0cddeb321edb7a5c15"});
 const db=getFirestore(app),DR=doc(db,"watchlist","progress"),OK="d96badfe",auth=getAuth(app);
 
@@ -2185,14 +2207,33 @@ async function boot(){
   const nw=all().filter(d=>newCount(d)>0).length;
   if(nw)toast(`${nw} finished show${nw===1?' has':'s have'} new episodes.`,'ok');
 }
-onAuthStateChanged(auth,user=>{if(user)boot()});
-addEventListener('online',()=>{if(!cloudReady&&auth.currentUser){bootTries=0;boot()}});
+/* Only the owner's account may reach the cloud list (see firestore.rules).
+   Devices that used the old anonymous sign-in are asked to sign in once. */
+const signedIn=u=>!!u&&!u.isAnonymous;
+onAuthStateChanged(auth,user=>{
+  document.body.classList.toggle('needlogin',!signedIn(user));
+  if(signedIn(user))boot();
+});
+$('signIn').onsubmit=async e=>{
+  e.preventDefault();
+  const btn=$('siBtn'),err=$('siErr');
+  err.textContent='';btn.disabled=true;
+  try{await signInWithEmailAndPassword(auth,$('siEmail').value.trim(),$('siPass').value);$('siPass').value=''}
+  catch(x){
+    console.error('sign-in failed',x);
+    err.textContent=x.code==='auth/network-request-failed'?'No connection. Try again when you are online.'
+      :x.code==='auth/too-many-requests'?'Too many tries. Wait a few minutes.'
+      :x.code==='auth/operation-not-allowed'?'Email sign-in is not switched on in Firebase.'
+      :'Wrong email or password.';
+  }
+  btn.disabled=false;
+};
+addEventListener('online',()=>{if(!cloudReady&&signedIn(auth.currentUser)){bootTries=0;boot()}});
 /* PWA: registered late and failure-tolerant — a broken worker must never
    stop the app loading. file:// has no service worker support at all. */
 if('serviceWorker' in navigator && location.protocol.startsWith('http')){
   addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(e=>console.warn('SW registration skipped',e)));
 }
-signInAnonymously(auth).catch(e=>{console.error('sign-in failed',e);sy('error');toast('Could not connect — working offline.','err')});
 fillGenres();render();
 </script>
 </body>
