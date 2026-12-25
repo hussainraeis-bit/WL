@@ -1,13 +1,14 @@
 rules_version = '2';
 
-// Locks the watchlist Firestore database to signed-in requests only.
-// This blocks anyone who found the API key (e.g. on GitHub) from reading
-// or writing your data directly via the Firestore REST/SDK API.
-// Deploy: paste into Firebase Console → Firestore Database → Rules → Publish.
+// Only the owner's account can read or change the watchlist.
+// Being signed in is not enough: anyone can create an anonymous sign-in with
+// the public API key, so the rule checks for one specific user.
+// Deploy: Firebase Console > Firestore Database > Rules: replace OWNER_UID with
+// the User UID from Authentication > Users, then Publish.
 service cloud.firestore {
   match /databases/{database}/documents {
     match /watchlist/{docId} {
-      allow read, write: if request.auth != null;
+      allow read, write: if request.auth != null && request.auth.uid == 'OWNER_UID';
     }
     match /{document=**} {
       allow read, write: if false;
